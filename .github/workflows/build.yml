@@ -1,5 +1,6 @@
 # 编译场：拉 lollipop7/fish-pocket 源码，打进「授权文件夹」的接入点，编出未签名 ipa，
-# 成功后发到 Release（公开仓库的 Release 资源不用登录就能下）；失败时把日志提交进 logs/。
+# 成功后发到 Release（公开仓库的 Release 资源不用登录就能下）。
+# 每一步的输出都进 /tmp/ci.log；无论成败，最后都把它提交到 logs/last-build.log。
 name: build ipa
 
 on:
@@ -7,7 +8,7 @@ on:
   push:
     branches: [main]
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "*/30 * * * *"
 
 permissions:
   contents: write
@@ -23,14 +24,18 @@ jobs:
     defaults:
       run:
         working-directory: src
+        shell: bash
     steps:
       - name: 取源码
         working-directory: .
-        run: git clone --depth 1 https://github.com/lollipop7/fish-pocket.git src
+        run: |
+          echo "### 取源码" | tee -a /tmp/ci.log
+          git clone --depth 1 https://github.com/lollipop7/fish-pocket.git src 2>&1 | tee -a /tmp/ci.log
 
       - name: 接入点（幂等）
         run: |
-          python3 - <<'PY'
+          echo "### 接入点" | tee -a /tmp/ci.log
+          python3 - <<'PY' 2>&1 | tee -a /tmp/ci.log
           import pathlib, sys
 
           def patch(path, anchor, addition, marker):
@@ -40,125 +45,95 @@ jobs:
                   print(f"{path}: 已接过，跳过")
                   return False
               if anchor not in text:
-                  sys.exit(f"{path}: 找不到锚点 {anchor!r}")
+                  print(f"{path}: 找不到锚点 {anchor!r}")
+                  sys.exit(1)
               file.write_text(text.replace(anchor, anchor + addition, 1), encoding="utf-8")
               print(f"{path}: 已接入")
               return True
 
-          patch(
-              "app/DshIOS/DshIOSApp.swift",
-              "        Telemetry.shared.launched()\n",
-              "        // 授权文件夹：启动时把用户选过的目录 scope 开在进程上\n"
-              "        ScopedFilesCapability.shared.bootstrap()\n",
-              "ScopedFilesCapability.shared.bootstrap()",
-          )
-          patch(
-              "app/DshIOS/NodeEngine.swift",
-              '        setenv("FISH_POCKET_URL_SCHEME", DshLink.scheme, 1)\n',
-              "        // 授权文件夹：清单给沙箱当可写根\n"
-              "        for (key, value) in ScopedFilesCapability.shared.environmentOverrides() {\n"
-              "            setenv(key, value, 1)\n"
-              "        }\n",
-              "ScopedFilesCapability.shared.environmentOverrides()",
-          )
-          patch(
-              "app/DshIOS/Views/SettingsView.swift",
-              '                NavigationLink { DataExportPage() } label: { row("导出 Bot", "square.and.arrow.up") }\n',
-              '                NavigationLink { ScopedFoldersPage() } label: { row("授权文件夹", "folder.badge.person.crop") }\n',
-              "ScopedFoldersPage()",
-          )
+          patch("app/DshIOS/DshIOSApp.swift",
+                "        Telemetry.shared.launched()\n",
+                "        // 授权文件夹：启动时把用户选过的目录 scope 开在进程上\n"
+                "        ScopedFilesCapability.shared.bootstrap()\n",
+                "ScopedFilesCapability.shared.bootstrap()")
+          patch("app/DshIOS/NodeEngine.swift",
+                '        setenv("FISH_POCKET_URL_SCHEME", DshLink.scheme, 1)\n',
+                "        // 授权文件夹：清单给沙箱当可写根\n"
+                "        for (key, value) in ScopedFilesCapability.shared.environmentOverrides() {\n"
+                "            setenv(key, value, 1)\n"
+                "        }\n",
+                "ScopedFilesCapability.shared.environmentOverrides()")
+          patch("app/DshIOS/Views/SettingsView.swift",
+                '                NavigationLink { DataExportPage() } label: { row("导出 Bot", "square.and.arrow.up") }\n',
+                '                NavigationLink { ScopedFoldersPage() } label: { row("授权文件夹", "folder.badge.person.crop") }\n',
+                "ScopedFoldersPage()")
           PY
 
       - uses: actions/setup-node@v5
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: src/engine/package-lock.json
 
-      - name: Xcode
+      - name: 环境诊断
         run: |
-          ls /Applications | grep -i xcode || true
-          sudo xcode-select -s /Applications/Xcode_27.2.app || sudo xcode-select -s /Applications/Xcode.app
-          xcodebuild -version
-
-      - name: Cache nodejs-mobile
-        id: nodejs-mobile
-        uses: actions/cache@v5
-        with:
-          path: |
-            src/vendor/nodejs-mobile/ios
-            src/vendor/nodejs-mobile/rooted
-          key: nodejs-mobile-${{ hashFiles('src/scripts/fetch-nodejs-mobile.sh', 'src/scripts/build-nodejs-mobile.sh') }}
+          {
+            echo "### 诊断"
+            uname -a
+            sw_vers
+            echo "--- /Applications"
+            ls /Applications
+            echo "--- xcodebuild"
+            xcodebuild -version || true
+            echo "--- 默认 xcode"
+            xcode-select -p || true
+            echo "--- node"
+            node -v || true
+          } 2>&1 | tee -a /tmp/ci.log
 
       - name: Fetch nodejs-mobile
-        if: steps.nodejs-mobile.outputs.cache-hit != 'true'
-        run: bash -c 'set -euo pipefail; bash scripts/fetch-nodejs-mobile.sh 2>&1 | tee -a /tmp/ci.log'
-
-      - name: Cache Python
-        id: python
-        uses: actions/cache@v5
-        with:
-          path: |
-            src/vendor/python/ios
-            src/vendor/python/rooted
-          key: python-${{ hashFiles('src/scripts/fetch-python.sh') }}
+        run: |
+          echo "### fetch-nodejs-mobile" | tee -a /tmp/ci.log
+          bash scripts/fetch-nodejs-mobile.sh 2>&1 | tee -a /tmp/ci.log
 
       - name: Fetch Python
-        if: steps.python.outputs.cache-hit != 'true'
-        run: bash -c 'set -euo pipefail; bash scripts/fetch-python.sh 2>&1 | tee -a /tmp/ci.log'
-
-      - name: Cache Python packages
-        id: python-packages
-        uses: actions/cache@v5
-        with:
-          path: src/vendor/python-packages
-          key: python-packages-${{ hashFiles('src/scripts/fetch-python-packages.sh', 'src/scripts/build-python-packages.sh', 'src/scripts/fetch-python.sh') }}
+        run: |
+          echo "### fetch-python" | tee -a /tmp/ci.log
+          bash scripts/fetch-python.sh 2>&1 | tee -a /tmp/ci.log
 
       - name: Fetch Python packages
-        if: steps.python-packages.outputs.cache-hit != 'true'
-        run: bash -c 'set -euo pipefail; bash scripts/fetch-python-packages.sh 2>&1 | tee -a /tmp/ci.log'
+        run: |
+          echo "### fetch-python-packages" | tee -a /tmp/ci.log
+          bash scripts/fetch-python-packages.sh 2>&1 | tee -a /tmp/ci.log
 
       - name: Check NodeMobile imports
-        run: bash -c 'set -euo pipefail; bash scripts/check-root-imports.sh 2>&1 | tee -a /tmp/ci.log'
-
-      - name: Cache libgit2
-        id: libgit2
-        uses: actions/cache@v5
-        with:
-          path: |
-            src/vendor/libgit2/Libgit2.xcframework
-            src/vendor/libgit2/ios-arm64
-            src/vendor/libgit2/ios-arm64-simulator
-            src/vendor/libgit2/macos
-          key: libgit2-${{ runner.os }}-${{ hashFiles('src/scripts/build-libgit2.sh') }}
+        run: |
+          echo "### check-root-imports" | tee -a /tmp/ci.log
+          bash scripts/check-root-imports.sh 2>&1 | tee -a /tmp/ci.log
 
       - name: Build libgit2
-        if: steps.libgit2.outputs.cache-hit != 'true'
-        run: bash -c 'set -euo pipefail; bash scripts/build-libgit2.sh 2>&1 | tee -a /tmp/ci.log'
-
-      - name: Cache FFmpeg
-        id: ffmpeg
-        uses: actions/cache@v5
-        with:
-          path: src/vendor/ffmpeg/FFmpeg.xcframework
-          key: ffmpeg-${{ runner.os }}-${{ hashFiles('src/scripts/fetch-ffmpeg.sh', 'src/scripts/build-ffmpeg.sh', 'src/native/ffmpeg/**') }}
+        run: |
+          echo "### build-libgit2" | tee -a /tmp/ci.log
+          bash scripts/build-libgit2.sh 2>&1 | tee -a /tmp/ci.log
 
       - name: Fetch FFmpeg
-        if: steps.ffmpeg.outputs.cache-hit != 'true'
-        run: bash -c 'set -euo pipefail; bash scripts/fetch-ffmpeg.sh 2>&1 | tee -a /tmp/ci.log'
+        run: |
+          echo "### fetch-ffmpeg" | tee -a /tmp/ci.log
+          bash scripts/fetch-ffmpeg.sh 2>&1 | tee -a /tmp/ci.log
 
       - name: Assemble engine
-        run: bash -c 'set -euo pipefail; bash scripts/build-engine.sh 2>&1 | tee -a /tmp/ci.log'
+        run: |
+          echo "### build-engine" | tee -a /tmp/ci.log
+          bash scripts/build-engine.sh 2>&1 | tee -a /tmp/ci.log
 
       - name: Generate project
         run: |
+          echo "### xcodegen" | tee -a /tmp/ci.log
           command -v xcodegen >/dev/null || brew install xcodegen
-          cd app && xcodegen generate --quiet
+          cd app && xcodegen generate --quiet 2>&1 | tee -a /tmp/ci.log
 
       - name: Build (device, unsigned)
         working-directory: src/app
         run: |
-          set -o pipefail
+          echo "### xcodebuild" | tee -a /tmp/ci.log
           xcodebuild -project DshIOS.xcodeproj -scheme DshIOS \
             -destination 'generic/platform=iOS' \
             -configuration Release \
@@ -171,7 +146,7 @@ jobs:
 
       - name: Package ipa
         run: |
-          set -euo pipefail
+          echo "### package" | tee -a /tmp/ci.log
           PRODUCTS=app/build/DerivedData/Build/Products/Release-iphoneos
           APP=$(find "$PRODUCTS" -maxdepth 1 -name '*.app' | head -n 1 || true)
           if [ -z "${APP:-}" ]; then echo "没有找到 .app"; ls -la "$PRODUCTS" || true; exit 1; fi
@@ -200,12 +175,12 @@ jobs:
             --title "FishPocket 未签名 ipa（含授权文件夹）" \
             --notes "源码 https://github.com/lollipop7/fish-pocket · 用 iLoaderX / ESign / Sideloadly 重签后安装。"
 
-      - name: 失败时把日志留在仓库里
-        if: failure()
+      - name: 日志留档
+        if: always()
         working-directory: .
         run: |
           mkdir -p logs
-          { echo "== ci.log =="; tail -n 3000 /tmp/ci.log 2>/dev/null || echo "(空)"; } > logs/last-build.log
+          { echo "job: ${{ job.status }}"; echo "== ci.log =="; tail -n 5000 /tmp/ci.log 2>/dev/null || echo "(空)"; } > logs/last-build.log
           git config user.name "build bot"
           git config user.email "build-bot@users.noreply.github.com"
           git add -A logs
