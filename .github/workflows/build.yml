@@ -1,0 +1,200 @@
+# 编译场：把 lollipop7/fish-pocket 拉下来，打进「授权文件夹」的接入点，编出未签名的 ipa，
+# 再传到 Release（公开仓库的 Release 资源不用登录就能下）。
+name: build ipa
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "*/15 * * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipa
+  cancel-in-progress: false
+
+jobs:
+  ipa:
+    runs-on: xcode-27
+    timeout-minutes: 150
+    defaults:
+      run:
+        working-directory: src
+    steps:
+      - name: 取源码
+        working-directory: .
+        run: git clone --depth 1 https://github.com/lollipop7/fish-pocket.git src
+
+      - name: 接入点（幂等）
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+
+          def patch(path, anchor, addition, marker):
+              file = pathlib.Path(path)
+              text = file.read_text(encoding="utf-8")
+              if marker in text:
+                  print(f"{path}: 已接过，跳过")
+                  return False
+              if anchor not in text:
+                  sys.exit(f"{path}: 找不到锚点 {anchor!r}")
+              file.write_text(text.replace(anchor, anchor + addition, 1), encoding="utf-8")
+              print(f"{path}: 已接入")
+              return True
+
+          patch(
+              "app/DshIOS/DshIOSApp.swift",
+              "        Telemetry.shared.launched()\n",
+              "        // 授权文件夹：启动时把用户选过的目录 scope 开在进程上\n"
+              "        ScopedFilesCapability.shared.bootstrap()\n",
+              "ScopedFilesCapability.shared.bootstrap()",
+          )
+          patch(
+              "app/DshIOS/NodeEngine.swift",
+              '        setenv("FISH_POCKET_URL_SCHEME", DshLink.scheme, 1)\n',
+              "        // 授权文件夹：清单给沙箱当可写根\n"
+              "        for (key, value) in ScopedFilesCapability.shared.environmentOverrides() {\n"
+              "            setenv(key, value, 1)\n"
+              "        }\n",
+              "ScopedFilesCapability.shared.environmentOverrides()",
+          )
+          patch(
+              "app/DshIOS/Views/SettingsView.swift",
+              '                NavigationLink { DataExportPage() } label: { row("导出 Bot", "square.and.arrow.up") }\n',
+              '                NavigationLink { ScopedFoldersPage() } label: { row("授权文件夹", "folder.badge.person.crop") }\n',
+              "ScopedFoldersPage()",
+          )
+          PY
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: src/engine/package-lock.json
+
+      - name: Xcode
+        run: |
+          ls /Applications | grep -i xcode || true
+          sudo xcode-select -s /Applications/Xcode_27.2.app || sudo xcode-select -s /Applications/Xcode.app
+          xcodebuild -version
+
+      - name: Cache nodejs-mobile
+        id: nodejs-mobile
+        uses: actions/cache@v5
+        with:
+          path: |
+            src/vendor/nodejs-mobile/ios
+            src/vendor/nodejs-mobile/rooted
+          key: nodejs-mobile-${{ hashFiles('src/scripts/fetch-nodejs-mobile.sh', 'src/scripts/build-nodejs-mobile.sh') }}
+
+      - name: Fetch nodejs-mobile
+        if: steps.nodejs-mobile.outputs.cache-hit != 'true'
+        run: scripts/fetch-nodejs-mobile.sh
+
+      - name: Cache Python
+        id: python
+        uses: actions/cache@v5
+        with:
+          path: |
+            src/vendor/python/ios
+            src/vendor/python/rooted
+          key: python-${{ hashFiles('src/scripts/fetch-python.sh') }}
+
+      - name: Fetch Python
+        if: steps.python.outputs.cache-hit != 'true'
+        run: scripts/fetch-python.sh
+
+      - name: Cache Python packages
+        id: python-packages
+        uses: actions/cache@v5
+        with:
+          path: src/vendor/python-packages
+          key: python-packages-${{ hashFiles('src/scripts/fetch-python-packages.sh', 'src/scripts/build-python-packages.sh', 'src/scripts/fetch-python.sh') }}
+
+      - name: Fetch Python packages
+        if: steps.python-packages.outputs.cache-hit != 'true'
+        run: scripts/fetch-python-packages.sh
+
+      - name: Check NodeMobile imports
+        run: scripts/check-root-imports.sh
+
+      - name: Cache libgit2
+        id: libgit2
+        uses: actions/cache@v5
+        with:
+          path: |
+            src/vendor/libgit2/Libgit2.xcframework
+            src/vendor/libgit2/ios-arm64
+            src/vendor/libgit2/ios-arm64-simulator
+            src/vendor/libgit2/macos
+          key: libgit2-${{ runner.os }}-${{ hashFiles('src/scripts/build-libgit2.sh') }}
+
+      - name: Build libgit2
+        if: steps.libgit2.outputs.cache-hit != 'true'
+        run: scripts/build-libgit2.sh
+
+      - name: Cache FFmpeg
+        id: ffmpeg
+        uses: actions/cache@v5
+        with:
+          path: src/vendor/ffmpeg/FFmpeg.xcframework
+          key: ffmpeg-${{ runner.os }}-${{ hashFiles('src/scripts/fetch-ffmpeg.sh', 'src/scripts/build-ffmpeg.sh', 'src/native/ffmpeg/**') }}
+
+      - name: Fetch FFmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        run: scripts/fetch-ffmpeg.sh
+
+      - name: Assemble engine
+        run: scripts/build-engine.sh
+
+      - name: Generate project
+        run: |
+          command -v xcodegen >/dev/null || brew install xcodegen
+          cd app && xcodegen generate --quiet
+
+      - name: Build (device, unsigned)
+        working-directory: src/app
+        run: |
+          xcodebuild -project DshIOS.xcodeproj -scheme DshIOS \
+            -destination 'generic/platform=iOS' \
+            -configuration Release \
+            -derivedDataPath build/DerivedData \
+            -skipPackagePluginValidation \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" EXPANDED_CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package ipa
+        run: |
+          set -euo pipefail
+          PRODUCTS=app/build/DerivedData/Build/Products/Release-iphoneos
+          APP=$(find "$PRODUCTS" -maxdepth 1 -name '*.app' | head -n 1 || true)
+          if [ -z "${APP:-}" ]; then echo "没有找到 .app"; ls -la "$PRODUCTS" || true; exit 1; fi
+          echo "打包 $APP"
+          rm -rf out && mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          cd out && zip -qry "../FishPocket-unsigned.ipa" Payload
+          ls -lh ../FishPocket-unsigned.ipa
+
+      - name: Publish release
+        if: success()
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete ipa-latest --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+          gh release create ipa-latest src/FishPocket-unsigned.ipa \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "FishPocket 未签名 ipa（含授权文件夹）" \
+            --notes "源码：https://github.com/lollipop7/fish-pocket · 用 iLoaderX / ESign / Sideloadly 重签后安装。"
+
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: FishPocket-unsigned-ipa
+          path: src/FishPocket-unsigned.ipa
+          retention-days: 14
