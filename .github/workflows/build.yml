@@ -1,5 +1,5 @@
-# 编译场：把 lollipop7/fish-pocket 拉下来，打进「授权文件夹」的接入点，编出未签名的 ipa，
-# 再传到 Release（公开仓库的 Release 资源不用登录就能下）。
+# 编译场：拉 lollipop7/fish-pocket 源码，打进「授权文件夹」的接入点，编出未签名 ipa，
+# 成功后发到 Release（公开仓库的 Release 资源不用登录就能下）；失败时把日志提交进 logs/。
 name: build ipa
 
 on:
@@ -92,7 +92,7 @@ jobs:
 
       - name: Fetch nodejs-mobile
         if: steps.nodejs-mobile.outputs.cache-hit != 'true'
-        run: scripts/fetch-nodejs-mobile.sh
+        run: bash -c 'set -euo pipefail; bash scripts/fetch-nodejs-mobile.sh 2>&1 | tee -a /tmp/ci.log'
 
       - name: Cache Python
         id: python
@@ -105,7 +105,7 @@ jobs:
 
       - name: Fetch Python
         if: steps.python.outputs.cache-hit != 'true'
-        run: scripts/fetch-python.sh
+        run: bash -c 'set -euo pipefail; bash scripts/fetch-python.sh 2>&1 | tee -a /tmp/ci.log'
 
       - name: Cache Python packages
         id: python-packages
@@ -116,10 +116,10 @@ jobs:
 
       - name: Fetch Python packages
         if: steps.python-packages.outputs.cache-hit != 'true'
-        run: scripts/fetch-python-packages.sh
+        run: bash -c 'set -euo pipefail; bash scripts/fetch-python-packages.sh 2>&1 | tee -a /tmp/ci.log'
 
       - name: Check NodeMobile imports
-        run: scripts/check-root-imports.sh
+        run: bash -c 'set -euo pipefail; bash scripts/check-root-imports.sh 2>&1 | tee -a /tmp/ci.log'
 
       - name: Cache libgit2
         id: libgit2
@@ -134,7 +134,7 @@ jobs:
 
       - name: Build libgit2
         if: steps.libgit2.outputs.cache-hit != 'true'
-        run: scripts/build-libgit2.sh
+        run: bash -c 'set -euo pipefail; bash scripts/build-libgit2.sh 2>&1 | tee -a /tmp/ci.log'
 
       - name: Cache FFmpeg
         id: ffmpeg
@@ -145,10 +145,10 @@ jobs:
 
       - name: Fetch FFmpeg
         if: steps.ffmpeg.outputs.cache-hit != 'true'
-        run: scripts/fetch-ffmpeg.sh
+        run: bash -c 'set -euo pipefail; bash scripts/fetch-ffmpeg.sh 2>&1 | tee -a /tmp/ci.log'
 
       - name: Assemble engine
-        run: scripts/build-engine.sh
+        run: bash -c 'set -euo pipefail; bash scripts/build-engine.sh 2>&1 | tee -a /tmp/ci.log'
 
       - name: Generate project
         run: |
@@ -158,6 +158,7 @@ jobs:
       - name: Build (device, unsigned)
         working-directory: src/app
         run: |
+          set -o pipefail
           xcodebuild -project DshIOS.xcodeproj -scheme DshIOS \
             -destination 'generic/platform=iOS' \
             -configuration Release \
@@ -166,7 +167,7 @@ jobs:
             ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" EXPANDED_CODE_SIGN_IDENTITY="" \
-            build
+            build 2>&1 | tee -a /tmp/ci.log
 
       - name: Package ipa
         run: |
@@ -180,6 +181,13 @@ jobs:
           cd out && zip -qry "../FishPocket-unsigned.ipa" Payload
           ls -lh ../FishPocket-unsigned.ipa
 
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: FishPocket-unsigned-ipa
+          path: src/FishPocket-unsigned.ipa
+          retention-days: 14
+
       - name: Publish release
         if: success()
         working-directory: .
@@ -190,11 +198,16 @@ jobs:
           gh release create ipa-latest src/FishPocket-unsigned.ipa \
             --repo "$GITHUB_REPOSITORY" \
             --title "FishPocket 未签名 ipa（含授权文件夹）" \
-            --notes "源码：https://github.com/lollipop7/fish-pocket · 用 iLoaderX / ESign / Sideloadly 重签后安装。"
+            --notes "源码 https://github.com/lollipop7/fish-pocket · 用 iLoaderX / ESign / Sideloadly 重签后安装。"
 
-      - uses: actions/upload-artifact@v4
-        if: success()
-        with:
-          name: FishPocket-unsigned-ipa
-          path: src/FishPocket-unsigned.ipa
-          retention-days: 14
+      - name: 失败时把日志留在仓库里
+        if: failure()
+        working-directory: .
+        run: |
+          mkdir -p logs
+          { echo "== ci.log =="; tail -n 3000 /tmp/ci.log 2>/dev/null || echo "(空)"; } > logs/last-build.log
+          git config user.name "build bot"
+          git config user.email "build-bot@users.noreply.github.com"
+          git add -A logs
+          git commit -m "build log $(date -u +%FT%TZ)" || true
+          git push || true
